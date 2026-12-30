@@ -1,9 +1,68 @@
 # Quest 1 terrain performance: analysis and decision
 
-Status: 2026-12-30. Scope: the `quest1` branch only. Nothing here has been
-re-measured on the headset this session; it is a reading of the source plus the
-run-33 numbers already recorded in the project handoff. Where a claim is a
-guess it says so.
+Status: 2026-12-30. Scope: the `quest1` branch only.
+
+**Update 2026-12-30, run-34 numbers are now in (§0).** They settle the
+pixel-vs-vertex question and **rule out fp16 TEV as the terrain fix**: terrain
+is fill/fragment-bound, not ALU- or vertex-bound. The original §2 decision tree
+and §4 lever list stand; §0 records which branch the data landed on and what to
+do about it. The rest of the doc below is the pre-measurement reasoning.
+
+## 0. Run-34 result: terrain is fill/fragment-bound
+
+Measured from `ports\tpvr\logs\run34\dusklight-20261230-211514.log`
+(`[gpuprof-split]`, per-draw GPU times on the split frames). Heavy spring
+frames hit 70–106 ms; the whole eye pass (`Offscreen external 2432x1344`) is
+almost all of it.
+
+Per-draw GPU time tracks **screen coverage**, not vertex count and not TEV
+stage count:
+
+| draw | verts | TEV | flags | GPU ms |
+|---|---|---|---|---|
+| `OpaListDarkBG #17` | 86 | 1 | k-zfl | **4.20** |
+| `OpaListDarkBG #6` | 310 | 3 | --zfl | **6.33** |
+| `OpaListBG #15` | 14638 | 1 | k-zfl cull0 | **16.57** |
+| `OpaListBG #16` | 6064 | 1 | k-zfl cull0 | **10.98** |
+| `OpaListDarkBG #5` | 9933 | 3 | --zfl | 1.81 |
+
+An 86-vertex, 1-TEV-stage draw costing 4.20 ms, and a 14638-vertex **1-stage**
+draw costing 16.57 ms while a 9933-vertex 3-stage draw costs 1.81 ms, can only
+mean the cost is **per covered pixel**. Not vertex-bound (verts don't predict
+ms). Not ALU-bound (the worst draws use 1 TEV stage — fp16 TEV math would save
+almost nothing on them). `XluListSky` (blended full-screen layers) is a further
+~6 ms of pure fill.
+
+The worst draws are all `k` (alpha-test / discard) + `cull0` (two-sided). On a
+tile GPU, discard **defeats early-Z/LRZ**, so every covered fragment runs the
+shader — and the eye pass runs it twice (stereo viewport replay) at 2432×1344.
+
+**Conclusion:** the fix family is **fragment-count reduction**, not shader-math
+cost.
+
+- **fp16 TEV (old §4.1): ruled out** by these numbers. Do not spend effort here.
+- **Render scale (§4.5): the immediate lever.** Fill cost scales ~with pixels,
+  so 0.7 should roughly halve the eye pass. Confirm on the headset (set VR
+  Render Scale 70%, relaunch, read the new `Offscreen external` ms); a ~2×
+  drop both proves fill-bound and is a playable gain today.
+- **FFR (§4.2): the real fix.** Periphery-only fragment reduction is exactly
+  the textbook answer for a fill-bound VR frame, and keeps center sharpness
+  that a uniform render-scale drop loses. It needs the shared-image GPU-direct
+  path (so terrain writes the XR swapchain image) plus a Dawn
+  fragment-density-map attach — scoped as the next effort, behind a VR setting.
+- **Alpha-test early-Z:** the `k`+`cull0` draws are the single worst class; a
+  depth-prepass didn't help the grass list before (tilers do HSR differently),
+  so treat this as part of the fill problem FFR/scale address, not a separate
+  quick fix.
+
+Everything below is the earlier reasoning; §4.1's fp16 recommendation is
+superseded by this section.
+
+---
+
+Nothing below has been re-measured on the headset; it is a reading of the
+source plus the run-33 numbers recorded in the project handoff. Where a claim
+is a guess it says so.
 
 This document exists because the terrain lists are the whole frame on Quest 1,
 and the next move has been stuck on *which* terrain fix to spend effort on. The
